@@ -23,6 +23,7 @@ import {
   vatLooksOff
 } from './detect.js';
 import { BASE_SUPPLIERS } from './suppliers.js';
+import { claudeEnabled, readReceiptWithClaude } from './claude.js';
 
 dotenv.config();
 
@@ -879,6 +880,71 @@ bot.on('document', async (ctx) => {
   }
 });
 
+// ---------- Claude-Erkennung ----------
+// Letztes Claude-Ergebnis – nur für /api/health.
+let LAST_CLAUDE = { ok: null, reason: null, at: null, model: null };
+
+const CLAUDE_IMAGE_TYPES = { jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', webp: 'image/webp', gif: 'image/gif' };
+const CLAUDE_MAX_IMAGE_BYTES = 4.5 * 1024 * 1024;
+
+// Bild für Claude vorbereiten: unbekannte Formate (z. B. HEIC) und sehr große
+// Dateien werden in ein handliches JPEG umgewandelt.
+async function claudeImage(buffer, ext) {
+  const mediaType = CLAUDE_IMAGE_TYPES[(ext || '').toLowerCase()];
+  if (mediaType && buffer.length <= CLAUDE_MAX_IMAGE_BYTES) return { buffer, mediaType };
+  try {
+    const sharp = (await import('sharp')).default;
+    const out = await sharp(buffer).rotate().resize({ width: 2400, height: 2400, fit: 'inside', withoutEnlargement: true })
+      .jpeg({ quality: 85 }).toBuffer();
+    return { buffer: out, mediaType: 'image/jpeg' };
+  } catch (error) {
+    console.error('Bild für Claude nicht umwandelbar:', error.message);
+    return mediaType ? { buffer, mediaType } : null;
+  }
+}
+
+// Beleg zusätzlich mit Claude lesen. Gibt null zurück, wenn Claude nicht
+// eingerichtet ist oder fehlschlägt – dann gilt die bisherige Erkennung.
+async function readWithClaude(session) {
+  if (!claudeEnabled()) return null;
+  try {
+    let files = [];
+    if (session.isImage) {
+      for (const im of session.images || []) {
+        const f = await claudeImage(im.buffer, im.ext);
+        if (f) files.push(f);
+      }
+    } else if (session.isPdf && session.buffer) {
+      files = [{ buffer: session.buffer, mediaType: 'application/pdf' }];
+    }
+    if (!files.length) return null;
+    const result = await readReceiptWithClaude(files, {
+      knownSuppliers: SUPPLIERS.map((s) => s.name),
+      ownCompanies: [...OWN_COMPANY_WORDS, 'Zeytoon GmbH', 'Toranj'],
+      ownUids: ['ATU77613478']
+    });
+    LAST_CLAUDE = { ok: true, reason: null, at: new Date().toISOString(), model: result.data._model || null };
+    return result;
+  } catch (error) {
+    console.error('Claude-Erkennung fehlgeschlagen:', error.message);
+    LAST_CLAUDE = { ok: false, reason: error.message, at: new Date().toISOString(), model: null };
+    return null;
+  }
+}
+
+// Claude-Lieferant mit der bekannten Liste abgleichen, damit gleiche
+// Lieferanten immer gleich heißen (wichtig für Suche, Zählung, Duplikate).
+function supplierFromClaude(d) {
+  if (!d || !d.supplier) return null;
+  const exact = SUPPLIERS.find((s) => normalize(s.name) === normalize(d.supplier));
+  if (exact) return { supplier: exact.name, guessed: false };
+  const hit =
+    matchSupplier(d.supplier, SUPPLIERS) ||
+    (d.supplier_legal ? matchSupplier(d.supplier_legal, SUPPLIERS) : null);
+  if (hit) return { supplier: hit, guessed: false };
+  return { supplier: d.supplier, guessed: true };
+}
+
 // Gemeinsame Verarbeitung: Download -> OCR -> Lieferant erkennen
 // items: Array von { fileId, messageId } – bei einem Album mehrere Seiten einer Rechnung.
 async function handleIncomingFile(ctx, sid, items, meta) {
@@ -895,7 +961,7 @@ async function handleIncomingFile(ctx, sid, items, meta) {
   const session = userSessions[sid];
 
   const pageCount = items.length;
-  await trackReply(
+  const readingMsg = await trackReply(
     ctx,
     session,
     pageCount > 1 ? `🔍 Lese Rechnung (${pageCount} Seiten)...` : '🔍 Lese Rechnung...'
@@ -952,9 +1018,25 @@ async function handleIncomingFile(ctx, sid, items, meta) {
 
   console.log(`OCR fertig – ${text.length} Zeichen erkannt (${pageCount} Seite(n))`);
 
+  // Zusätzlich mit Claude lesen (versteht Aussteller und Brutto/Netto besser)
+  const claude = await readWithClaude(session);
+  if (claude) {
+    console.log(
+      `Claude (${claude.data._model}): ${claude.data.supplier} Brutto=${claude.data.total_gross} ` +
+      `MwSt=${claude.data.vat_total} Datum=${claude.data.invoice_date} Nr=${claude.data.receipt_number}` +
+      (claude.issues.length ? ` – offen: ${claude.issues.join(' | ')}` : '')
+    );
+  }
+
+  // "Lese Rechnung..." entfernen, damit die Antwort ganz unten neu erscheint
+  if (readingMsg) {
+    await ctx.telegram.deleteMessage(session.chatId, readingMsg.message_id).catch(() => {});
+    session.botMessages = session.botMessages.filter((id) => id !== readingMsg.message_id);
+  }
+
   // Kein Text erkannt -> Grund im Chat nennen. Sonst wirkt es so, als könnte der
   // Bot den Beleg nicht lesen, obwohl in Wahrheit der Dienst ausgefallen ist.
-  if (!text || !text.trim()) {
+  if ((!text || !text.trim()) && !claude) {
     await trackReply(
       ctx,
       session,
@@ -989,6 +1071,30 @@ Ich frage die Werte jetzt Schritt für Schritt ab.`,
   session.invoiceDate = found.invoiceDate;
   session.receiptNumber = found.receiptNumber;
   session.amazonCount = found.amazonCount || 0;
+
+  // Claude-Werte haben Vorrang, wo sie vorhanden sind
+  session.claudeHints = [];
+  if (claude) {
+    const d = claude.data;
+    if (d.total_gross) {
+      session.total = d.total_gross;
+      session.totalSource = 'claude';
+      if (d.vat_breakdown.length || d.reverse_charge) {
+        session.vat = d.vat_total;
+        session.vatSource = 'claude';
+      }
+    }
+    if (d.invoice_date && detectDate(d.invoice_date.split('-').reverse().join('.'), new Date(), 10 * 365)) {
+      session.invoiceDate = d.invoice_date;
+    }
+    if (d.receipt_number) session.receiptNumber = String(d.receipt_number).trim();
+    if (d.invoice_count > 1) session.amazonCount = d.invoice_count;
+    session.claudeSupplier = supplierFromClaude(d);
+    session.vatRates = d.vat_breakdown.map((r) => ({ rate: r.rate, net: r.net, vat: r.vat }));
+    session.reverseCharge = !!d.reverse_charge;
+    session.claudeHints = [...claude.notes, ...claude.issues];
+    if (d.warning) session.claudeHints.push(d.warning);
+  }
   console.log(
     `Erkannt: Brutto=${found.total} (${found.totalSource}) MwSt=${found.vat} (${found.vatSource}) ` +
     `Datum=${found.invoiceDate} Nr=${found.receiptNumber}`
@@ -1007,7 +1113,10 @@ function proceedAfterOcr(ctx, sid) {
 
   // 1) Bekannte Stichwort-Liste (sicherste Erkennung), sonst frei aus dem
   //    Beleg-Kopf lesen – jeweils über beide OCR-Lesarten.
-  const { supplier, guessed } = findSupplier([session.extractedText, session.extractedTextAlt]);
+  const { supplier, guessed } =
+    session.claudeSupplier && session.claudeSupplier.supplier
+      ? session.claudeSupplier
+      : findSupplier([session.extractedText, session.extractedTextAlt]);
 
   if (supplier) {
     session.supplier = supplier;
@@ -1533,6 +1642,20 @@ function mdEscape(v) {
   return String(v == null ? '' : v).replace(/([_*`\[])/g, '\\$1');
 }
 
+// Netto = Brutto − MwSt (bleibt dadurch auch nach einer Korrektur stimmig)
+function netOf(s) {
+  return typeof s.total === 'number' && typeof s.vat === 'number'
+    ? Math.round((s.total - s.vat) * 100) / 100
+    : null;
+}
+
+// Aufteilung nach Steuersätzen, nur solange die MwSt nicht von Hand geändert wurde
+function vatRatesText(s) {
+  if (s.vatSource !== 'claude' || !Array.isArray(s.vatRates)) return '';
+  const parts = s.vatRates.filter((r) => r.rate > 0).map((r) => `${r.rate} %: ${euro(r.vat)}`);
+  return parts.length > 1 ? ` (${parts.join(' · ')})` : parts.length === 1 ? ` (${s.vatRates.find((r) => r.rate > 0).rate} %)` : '';
+}
+
 // Zahlungsart hübsch + ohne Unterstrich anzeigen
 function prettyPayment(p) {
   const map = {
@@ -1593,6 +1716,9 @@ function showReview(ctx, sid) {
     hints.push(`${s.amazonCount} Rechnungen in diesem PDF – der Betrag ist die Summe.`);
   }
 
+  if (s.reverseCharge) hints.push('Reverse Charge – auf dem Beleg ist keine Vorsteuer ausgewiesen.');
+  for (const h of s.claudeHints || []) hints.push(h);
+
   const kind = receiptKind(s.paymentMethod);
   const monthKey = s.invoiceDate ? s.invoiceDate.slice(0, 7) : monthKeyOf(new Date());
 
@@ -1600,7 +1726,8 @@ function showReview(ctx, sid) {
     `📋 *Bitte prüfen:*\n\n` +
     `🏪 Lieferant: ${mdEscape(s.supplier || '—')}\n` +
     `💶 Brutto: ${fmtAmount(s.total)}${totalFlag}\n` +
-    `🧾 MwSt: ${fmtAmount(s.vat)}${vatFlag}\n` +
+    `💵 Netto: ${fmtAmount(netOf(s))}\n` +
+    `🧾 MwSt: ${fmtAmount(s.vat)}${vatFlag}${vatRatesText(s)}\n` +
     `📅 Datum: ${fmtDate(s.invoiceDate)}\n` +
     `🔖 Beleg-Nr.: ${mdEscape(s.receiptNumber || '—')}\n` +
     `${paymentIcon(s.paymentMethod)} Zahlung: ${mdEscape(prettyPayment(s.paymentMethod))}\n` +
@@ -1878,6 +2005,7 @@ function buildCaption(session) {
 
   if (session.receiptNumber) lines.push(`🔖 Beleg-Nr. ${session.receiptNumber}`);
   if (typeof session.total === 'number') lines.push(`💶 Brutto ${euro(session.total)}`);
+  if (netOf(session) !== null) lines.push(`💵 Netto ${euro(netOf(session))}`);
   if (typeof session.vat === 'number') lines.push(`🧾 davon MwSt ${euro(session.vat)}`);
 
   const pages = session.images ? session.images.length : 0;
@@ -1898,8 +2026,10 @@ async function persistInvoice(session) {
     kind: receiptKind(session.paymentMethod).key, // Kassenrechnung / Eingangsrechnung
     total: typeof session.total === 'number' ? session.total : null,
     vat: typeof session.vat === 'number' ? session.vat : null,
+    net: netOf(session),
     invoiceDate: session.invoiceDate || null,
     receiptNumber: session.receiptNumber || null,
+    readBy: session.totalSource === 'claude' ? 'claude' : 'ocr',
     month,
     createdAt: new Date().toISOString()
   });
@@ -1923,14 +2053,20 @@ const usePolling =
 app.get('/api/health', (req, res) => {
   res.json({
     status: 'ok',
-    version: '2026-09-17-finom-v1',
+    version: '2026-12-08-claude-v1',
     features: [
       'ocr-dual', 'ocr-lang-de', 'crop', 'multipage', 'viva', 'finom',
       'receiptNr-v3', 'vat-v5', 'vat-multiline-rates', 'vat-repeated-rates',
       'vat-active-rates', 'vat-tax-free',
       'total-columns', 'total-payment-line', 'total-label-order', 'date-v2',
-      'supplier-v4', 'supplier-search', 'dup-check', 'kassen-eingangsrechnung'
+      'supplier-v4', 'supplier-search', 'dup-check', 'kassen-eingangsrechnung',
+      'claude-extract', 'netto-anzeige'
     ],
+    claude: !claudeEnabled()
+      ? 'nicht eingerichtet (ANTHROPIC_API_KEY fehlt)'
+      : LAST_CLAUDE.ok === null ? 'eingerichtet, noch kein Beleg seit Start' : LAST_CLAUDE.ok ? 'ok' : 'FEHLER',
+    claudeReason: LAST_CLAUDE.reason,
+    claudeModel: LAST_CLAUDE.model,
     firebase: FIREBASE_DB ? 'konfiguriert' : 'fehlt',
     suppliers: SUPPLIERS.length,
     mode: usePolling ? 'polling' : 'webhook',
@@ -1944,6 +2080,7 @@ app.get('/api/health', (req, res) => {
 app.get('/api/diag', async (req, res) => {
   const out = {
     visionKeyLen: (process.env.GOOGLE_VISION_API_KEY || '').length,
+    anthropicKeyLen: (process.env.ANTHROPIC_API_KEY || '').length,
     dbSecretLen: (process.env.FIREBASE_DB_SECRET || '').length,
     dbUrl: process.env.FIREBASE_DATABASE_URL || '(leer)',
     webhookEnv: process.env.WEBHOOK_URL || '(leer)'
