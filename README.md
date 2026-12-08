@@ -35,6 +35,22 @@ zeytoon-receipt-bot/
 └── README.md
 ```
 
+### Beleg mit Claude lesen (`api/claude.js`)
+
+Ist `ANTHROPIC_API_KEY` gesetzt, liest der Bot jeden Beleg zusätzlich mit Claude
+(Bild bzw. PDF direkt, kein OCR-Text). Claude bekommt die Liste der bekannten
+Lieferanten und klare Regeln: Lieferant = **Aussteller** (nie die eigene Firma),
+Brutto = Endbetrag inkl. USt, USt-Aufteilung je Steuersatz aus der Steuertabelle.
+
+Danach wird **nachgerechnet** (`checkClaudeResult`, getestet in
+`test/claude.test.mjs`): Netto + USt = Brutto je Satz, Summe = Gesamtbetrag,
+Steuersatz passt zur USt. Eindeutige Fehler (z. B. Netto als Brutto gelesen)
+werden korrigiert, sonst liest Claude ein zweites Mal mit Hinweis auf den
+Fehler. Was offen bleibt, steht in der Prüfen-Übersicht als ⚠️.
+
+Claude-Werte haben Vorrang; fehlt der Schlüssel oder schlägt Claude fehl, gilt
+die bisherige Erkennung unten. `/api/health` zeigt unter `claude` den Status.
+
 ### Wie die Werte vom Beleg gelesen werden (`api/detect.js`)
 
 Die Erkennung steckt bewusst in einem eigenen Modul ohne Telegram/Firebase –
