@@ -278,18 +278,42 @@ export function checkClaudeResult(raw, { ownCompanies = ['zeytoon'], ownUids = [
 }
 
 /**
+ * Lohnt ein zweiter Leseversuch? Nicht bei reinen Cent-Rundungen, die der
+ * Rechen-Check ohnehin meldet; schon bei fehlendem Betrag/Lieferant oder einer
+ * Abweichung von mehr als 0,10 €.
+ */
+export function needsSecondRead(result) {
+  const d = result.data || {};
+  if (!num(d.total_gross) || !String(d.supplier || '').trim()) return true;
+  const n = (x) => parseFloat(x);
+  return result.issues.some((issue) => {
+    let m = issue.match(/Netto (-?[\d.]+) \+ USt (-?[\d.]+) ergibt nicht Brutto (-?[\d.]+)/);
+    if (m) return Math.abs(n(m[1]) + n(m[2]) - n(m[3])) > 0.1;
+    m = issue.match(/^(-?[\d.]+) %-Zeile: USt (-?[\d.]+) passt nicht zu Netto (-?[\d.]+)/);
+    if (m) return Math.abs((n(m[3]) * n(m[1])) / 100 - n(m[2])) > 0.1;
+    m = issue.match(/Steuerzeilen ergeben (-?[\d.]+) brutto, Gesamtbetrag ist aber (-?[\d.]+)/);
+    if (m) return Math.abs(n(m[1]) - n(m[2])) > 0.1;
+    return true; // alles andere (eigene Firma, keine USt-Aufteilung, kein Betrag)
+  });
+}
+
+/**
  * Beleg lesen: Claude fragen, nachrechnen, bei Unstimmigkeiten einmal mit
  * Hinweis nachlesen lassen. Wirft bei technischem Fehler.
  */
 export async function readReceiptWithClaude(files, opts = {}) {
   const first = await callClaude(files, opts);
   let best = checkClaudeResult(first, opts);
+  best.attempts = 1;
 
-  if (best.issues.length) {
+  // Zweiter Leseversuch kostet noch einmal die volle Claude-Zeit. Nur wenn es
+  // sich lohnt: ein Betrag fehlt/passt nicht oder der Lieferant ist offen.
+  if (best.issues.length && needsSecondRead(best)) {
     try {
       const hint = best.issues.map((i) => `- ${i}`).join('\n');
       const second = checkClaudeResult(await callClaude(files, { ...opts, hint }), opts);
       if (second.issues.length < best.issues.length) best = second;
+      best.attempts = 2;
     } catch (error) {
       console.error('Claude 2. Versuch fehlgeschlagen:', error.message);
     }
