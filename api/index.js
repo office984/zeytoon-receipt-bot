@@ -1732,7 +1732,7 @@ function showReview(ctx, sid) {
     `🔖 Beleg-Nr.: ${mdEscape(s.receiptNumber || '—')}\n` +
     `${paymentIcon(s.paymentMethod)} Zahlung: ${mdEscape(prettyPayment(s.paymentMethod))}\n` +
     `${kind.icon} Art: ${kind.short} · ${monthLabel(monthKey)}\n` +
-    (hints.length ? `\n⚠️ ${hints.join('\n⚠️ ')}\n` : '') +
+    (hints.length ? `\n⚠️ ${hints.map(mdEscape).join('\n⚠️ ')}\n` : '') +
     `\nStimmt alles? Sonst einzeln korrigieren:`;
   trackReply(ctx, s, txt, {
     parse_mode: 'Markdown',
