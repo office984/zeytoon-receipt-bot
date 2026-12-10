@@ -967,66 +967,95 @@ async function handleIncomingFile(ctx, sid, items, meta) {
     pageCount > 1 ? `🔍 Lese Rechnung (${pageCount} Seiten)...` : '🔍 Lese Rechnung...'
   );
 
-  // OCR ausführen (Fehler -> trotzdem manuell weiter)
+  // Erst alle Dateien laden, dann Google-OCR und Claude GLEICHZEITIG laufen
+  // lassen. Claude liest das Bild selbst und braucht den OCR-Text nicht –
+  // nacheinander kostete das bei jedem Beleg unnötig Zeit.
   let text = '';
   let altText = '';
   let ocrError = null;
+  const t0 = Date.now();
+  let tOcr = null;
+  let tClaude = null;
   try {
     if (meta.isImage) {
-      // Jede Seite herunterladen + per OCR lesen; Texte aller Seiten zusammenführen
-      const texts = [];
-      const altTexts = [];
-      for (const it of items) {
-        const { buffer, ext } = await downloadTelegramFile(ctx, it.fileId);
-        let pageText = '';
-        let pageAlt = '';
-        let pageBox = null;
-        try {
-          const r = await ocrImage(buffer.toString('base64'));
-          pageText = r.text;
-          pageAlt = r.altText;
-          pageBox = r.bbox;
-        } catch (error) {
-          ocrError = error.response?.data ? JSON.stringify(error.response.data) : error.message;
-          console.error('OCR error:', ocrError);
-        }
-        session.images.push({ buffer, ext, cropBox: pageBox });
-        if (pageText) texts.push(pageText);
-        if (pageAlt) altTexts.push(pageAlt);
-      }
-      text = texts.join('\n');
-      altText = altTexts.join('\n');
-      // Rückwärtskompatibel: erste Seite auch als buffer/ext/cropBox bereitstellen
-      if (session.images[0]) {
-        session.buffer = session.images[0].buffer;
-        session.ext = session.images[0].ext;
-        session.cropBox = session.images[0].cropBox;
-      }
+      const files = await Promise.all(items.map((it) => downloadTelegramFile(ctx, it.fileId)));
+      for (const { buffer, ext } of files) session.images.push({ buffer, ext, cropBox: null });
     } else {
       // PDF / sonstige Datei: nur die erste (einzige) Datei
       const { buffer, ext } = await downloadTelegramFile(ctx, items[0].fileId);
       session.buffer = buffer;
       session.ext = ext;
-      if (meta.isPdf) {
-        text = await ocrPdf(buffer.toString('base64'));
-      }
     }
   } catch (error) {
     ocrError = error.response?.data ? JSON.stringify(error.response.data) : error.message;
-    console.error('OCR error:', ocrError);
+    console.error('Download error:', ocrError);
   }
+  const tDownload = Date.now() - t0;
 
-  console.log(`OCR fertig – ${text.length} Zeichen erkannt (${pageCount} Seite(n))`);
+  // OCR ausführen (Fehler -> trotzdem manuell weiter)
+  const runOcr = async () => {
+    try {
+      if (meta.isImage) {
+        // Alle Seiten gleichzeitig lesen; Texte in Seitenreihenfolge zusammenführen
+        const results = await Promise.all(
+          session.images.map((im) =>
+            ocrImage(im.buffer.toString('base64')).catch((error) => {
+              ocrError = error.response?.data ? JSON.stringify(error.response.data) : error.message;
+              console.error('OCR error:', ocrError);
+              return null;
+            })
+          )
+        );
+        const texts = [];
+        const altTexts = [];
+        results.forEach((r, i) => {
+          if (!r) return;
+          session.images[i].cropBox = r.bbox;
+          if (r.text) texts.push(r.text);
+          if (r.altText) altTexts.push(r.altText);
+        });
+        text = texts.join('\n');
+        altText = altTexts.join('\n');
+        // Rückwärtskompatibel: erste Seite auch als buffer/ext/cropBox bereitstellen
+        if (session.images[0]) {
+          session.buffer = session.images[0].buffer;
+          session.ext = session.images[0].ext;
+          session.cropBox = session.images[0].cropBox;
+        }
+      } else if (meta.isPdf && session.buffer) {
+        text = await ocrPdf(session.buffer.toString('base64'));
+      }
+    } catch (error) {
+      ocrError = error.response?.data ? JSON.stringify(error.response.data) : error.message;
+      console.error('OCR error:', ocrError);
+    } finally {
+      tOcr = Date.now() - t0;
+    }
+  };
 
   // Zusätzlich mit Claude lesen (versteht Aussteller und Brutto/Netto besser)
-  const claude = await readWithClaude(session);
+  const runClaude = async () => {
+    try {
+      return await readWithClaude(session);
+    } finally {
+      tClaude = Date.now() - t0;
+    }
+  };
+
+  const [, claude] = await Promise.all([runOcr(), runClaude()]);
+
+  console.log(`OCR fertig – ${text.length} Zeichen erkannt (${pageCount} Seite(n))`);
   if (claude) {
     console.log(
-      `Claude (${claude.data._model}): ${claude.data.supplier} Brutto=${claude.data.total_gross} ` +
+      `Claude (${claude.data._model}, ${claude.attempts || 1} Versuch(e)): ${claude.data.supplier} Brutto=${claude.data.total_gross} ` +
       `MwSt=${claude.data.vat_total} Datum=${claude.data.invoice_date} Nr=${claude.data.receipt_number}` +
       (claude.issues.length ? ` – offen: ${claude.issues.join(' | ')}` : '')
     );
   }
+  console.log(
+    `⏱️ Download ${(tDownload / 1000).toFixed(1)}s · OCR fertig nach ${((tOcr ?? 0) / 1000).toFixed(1)}s · ` +
+    `Claude fertig nach ${((tClaude ?? 0) / 1000).toFixed(1)}s`
+  );
 
   // "Lese Rechnung..." entfernen, damit die Antwort ganz unten neu erscheint
   if (readingMsg) {
