@@ -140,3 +140,30 @@ test('Nicht verfügbares Modell -> nächstes Modell', async () => {
     delete process.env.CLAUDE_MODEL;
   }
 });
+
+// ---------- needsSecondRead: zweiter Leseversuch nur, wenn er sich lohnt ----------
+import { needsSecondRead } from '../api/claude.js';
+
+test('needsSecondRead: Cent-Rundung -> kein zweiter Versuch', () => {
+  const r = { data: { total_gross: 406.29, supplier: 'Fastpack GmbH' },
+    issues: ['Steuerzeilen ergeben 406.28 brutto, Gesamtbetrag ist aber 406.29.'] };
+  assert.equal(needsSecondRead(r), false);
+});
+
+test('needsSecondRead: echte Abweichung -> zweiter Versuch', () => {
+  const r = { data: { total_gross: 120, supplier: 'Metro' },
+    issues: ['Steuerzeilen ergeben 100 brutto, Gesamtbetrag ist aber 120.'] };
+  assert.equal(needsSecondRead(r), true);
+});
+
+test('needsSecondRead: USt-Zeile knapp daneben -> kein zweiter Versuch', () => {
+  const r = { data: { total_gross: 12, supplier: 'Billa' },
+    issues: ['20 %-Zeile: USt 2.06 passt nicht zu Netto 10.00 × 20 %.'] };
+  assert.equal(needsSecondRead(r), false);
+});
+
+test('needsSecondRead: eigene Firma / kein Lieferant -> zweiter Versuch', () => {
+  assert.equal(needsSecondRead({ data: { total_gross: 5, supplier: '' }, issues: ['x'] }), true);
+  assert.equal(needsSecondRead({ data: { total_gross: 5, supplier: 'A' },
+    issues: ['Als Lieferant wurde unsere eigene Firma erkannt – gesucht ist der AUSSTELLER der Rechnung.'] }), true);
+});
